@@ -1,5 +1,3 @@
-# JSON Streaming
-
 import json
 import csv
 import os
@@ -9,20 +7,20 @@ from collections import defaultdict
 # SETUP & FILE PATHS
 # ==========================================
 base_path = '/Users/erlanggaroesdyoko/Documents/JET Prep/'
-customer_path = os.path.join(base_path, 'clean_customer_info.json')  # Standard JSON
-order_stream_path = os.path.join(base_path, 'order_history.jsonl')    # Streaming JSONL
+customer_path = os.path.join(base_path, 'clean_customer_info.json')  
+order_stream_path = os.path.join(base_path, 'order_history.jsonl')    
 silver_output_path = os.path.join(base_path, 'silver_clean_orders.csv')
 dlq_output_path = os.path.join(base_path, 'dlq_failed_orders.json')
 
 # ==========================================
-# PHASE 1: LOAD THE REFERENCE MAP (Standard JSON)
+# PHASE 1: LOAD THE REFERENCE MAP
 # ==========================================
 def load_customer_map_json(filepath):
     """Loads the small dimension table into RAM for O(1) lookups."""
     profile_map = {}
     try:
         with open(filepath, 'r', encoding='utf-8') as file:
-            customers = json.load(file) # Standard load for small file
+            customers = json.load(file) 
             profile_map = {str(p.get('customer_id')): p for p in customers if 'customer_id' in p}
         print(f"Loaded {len(profile_map)} customer profiles.")
     except Exception as e:
@@ -30,103 +28,109 @@ def load_customer_map_json(filepath):
     return profile_map
 
 # ==========================================
-# PHASE 2: STREAM, AUDIT, WRITE & AGGREGATE 
+# PHASE 2: HELPER FUNCTIONS (Testable & Modular)
 # ==========================================
-def process_streaming_pipeline(stream_input_path, profile_map, silver_csv_path, dlq_json_path):
-    """The Holy Grail: Reads JSONL line-by-line and writes to CSV simultaneously."""
+def clean_and_mask_row(row, profile_map):
+    """Processes exactly ONE row. Handles the Trust Boundary and PII."""
+    cust_id = str(row.get('Customer ID', '')).strip()
+    
+    # 1. Audit
+    if not cust_id or cust_id == 'None':
+        raise ValueError('Customer ID missing.')
+    if cust_id not in profile_map:
+        raise ValueError(f'Customer ID {cust_id} not in Database.')
+
+    clean_row = row.copy()
+    
+    # 2. Trust Boundary
+    clean_row['Total'] = float(clean_row.get('Total', 0.0))
+    clean_row['KPT duration (minutes)'] = float(clean_row.get('KPT duration (minutes)', 0.0))
+    clean_row['Rider wait time (minutes)'] = float(clean_row.get('Rider wait time (minutes)', 0.0))
+
+    # 3. PII Masking
+    customer_data = profile_map[cust_id].copy()
+    customer_data.pop('phone_number', None)
+    customer_data.pop('email', None)
+    
+    clean_row.update(customer_data)
+    clean_row['merge_status'] = 'SUCCESS'
+    
+    return clean_row, cust_id
+
+def update_gold_metrics(clean_row, cust_id, stats):
+    """Updates the math for ONE row."""
+    res_name = clean_row.get('Restaurant name', 'Unknown')
+    res = stats[res_name]
+
+    res['num_of_orders'] += 1
+    res['total_sales'] += clean_row['Total']
+    res['customer_set'].add(cust_id)
+    res['total_kpt'] += clean_row['KPT duration (minutes)']
+    res['total_wait'] += clean_row['Rider wait time (minutes)']
+
+    raw_items = clean_row.get('Items in order', '')
+    if raw_items:
+        for item_entry in raw_items.split(','):
+            try: 
+                res['total_items'] += int(item_entry.strip().split(' x ')[0])
+            except (ValueError, TypeError, IndexError):
+                res['total_items'] += 1
+
+# ==========================================
+# PHASE 3: THE MAIN STREAMING LOOP
+# ==========================================
+def run_streaming_pipeline(stream_input_path, profile_map, silver_csv_path, dlq_json_path):
+    """The Conveyor Belt: Passes data to helpers and writes to disk immediately."""
     dlq_merge = []
     success_count = 0
     
-    # 1. Setup Gold Tier Aggregator
     stats = defaultdict(lambda: {
-        'total_sales': 0.0, 
-        'num_of_orders': 0,
-        'total_items': 0,
-        'total_kpt': 0.0,
-        'total_wait': 0.0,
-        'customer_set': set()
+        'total_sales': 0.0, 'num_of_orders': 0, 'total_items': 0,
+        'total_kpt': 0.0, 'total_wait': 0.0, 'customer_set': set()
     })
 
-    # 2. Open BOTH the input stream and the output CSV simultaneously
     with open(stream_input_path, 'r', encoding='utf-8') as infile, \
          open(silver_csv_path, 'w', newline='', encoding='utf-8-sig') as outfile:
         
-        csv_writer = None # We will initialize this when we get our first clean row
+        csv_writer = None 
         
-        # 3. THE CONVEYOR BELT: Process one line at a time
         for line in infile:
             line = line.strip()
             if not line:
                 continue
                 
             try:
-                # Load String: Convert the text line into a Python Dictionary
-                row = json.loads(line)
+                # 1. Grab the box
+                raw_row = json.loads(line)
                 
-                # --- THE AUDIT ---
-                cust_id = str(row.get('Customer ID', '')).strip()
-                if not cust_id or cust_id == 'None':
-                    raise ValueError('Customer ID missing.')
-                if cust_id not in profile_map:
-                    raise ValueError(f'Customer ID {cust_id} not in Database.')
-
-                merged_data = row.copy()
-
-                # --- TRUST BOUNDARY ---
-                merged_data['Total'] = float(merged_data.get('Total', 0.0))
-                merged_data['KPT duration (minutes)'] = float(merged_data.get('KPT duration (minutes)', 0.0))
-                merged_data['Rider wait time (minutes)'] = float(merged_data.get('Rider wait time (minutes)', 0.0))
-
-                # --- PII REMOVAL ---
-                customer_data = profile_map[cust_id].copy()
-                customer_data.pop('phone_number', None)
-                customer_data.pop('email', None)
+                # 2. Send box to the cleaning station (Helper 1)
+                clean_row, cust_id = clean_and_mask_row(raw_row, profile_map)
                 
-                merged_data.update(customer_data)
-                merged_data['merge_status'] = 'SUCCESS'
-                
-                # --- INSTANT SILVER WRITE (Zero Memory Buildup) ---
+                # 3. Write it immediately (Zero Memory Buildup)
                 if csv_writer is None:
-                    # Dynamically grab the headers from the first successful row
-                    csv_writer = csv.DictWriter(outfile, fieldnames=merged_data.keys())
+                    csv_writer = csv.DictWriter(outfile, fieldnames=clean_row.keys())
                     csv_writer.writeheader()
                     
-                # Save to hard drive and forget it!
-                csv_writer.writerow(merged_data) 
+                csv_writer.writerow(clean_row) 
                 success_count += 1
 
-                # --- INSTANT GOLD AGGREGATION ---
-                res_name = merged_data.get('Restaurant name', 'Unknown')
-                res = stats[res_name]
-
-                res['num_of_orders'] += 1
-                res['total_sales'] += merged_data['Total']
-                res['customer_set'].add(cust_id)
-                res['total_kpt'] += merged_data['KPT duration (minutes)']
-                res['total_wait'] += merged_data['Rider wait time (minutes)']
-
-                raw_items = merged_data.get('Items in order', '')
-                if raw_items:
-                    for item_entry in raw_items.split(','):
-                        try: 
-                            res['total_items'] += int(item_entry.strip().split(' x ')[0])
-                        except (ValueError, TypeError, IndexError):
-                            res['total_items'] += 1
+                # 4. Update the math (Helper 2)
+                update_gold_metrics(clean_row, cust_id, stats)
 
             except Exception as e:
-                # --- DLQ ROUTING ---
+                # Route to DLQ if ANYTHING in the helper functions failed
                 dlq_merge.append({
                     'error_log': str(e),
-                    'original_record': line # We save the raw, broken JSON string
+                    'original_record': line
                 })
                 
-    # 4. Loop is finished. Save DLQ to JSON.
+    # Loop is finished. Save DLQ to JSON.
     with open(dlq_json_path, 'w', encoding='utf-8') as dlq_file:
         json.dump(dlq_merge, dlq_file, indent=4)
         
     print(f'Stream complete. SUCCESS: {success_count} | DLQ: {len(dlq_merge)}')
     
-    # 5. Finalize Gold Math
+    # Finalize Gold Math Averages
     final_table = []
     for name, data in stats.items():
         count = data['num_of_orders']
@@ -144,7 +148,7 @@ def process_streaming_pipeline(stream_input_path, profile_map, silver_csv_path, 
     return sorted(final_table, key=lambda x: x['total_sales'], reverse=True)
 
 # ==========================================
-# PHASE 3: SAVE GOLD METRICS
+# PHASE 4: SAVE GOLD METRICS
 # ==========================================
 def save_gold_csv(data, filename):
     if not data:
@@ -159,20 +163,17 @@ def save_gold_csv(data, filename):
 # ==========================================
 # EXECUTION WORKFLOW
 # ==========================================
-print("--- Starting True Streaming Pipeline ---")
+print("--- Starting Modular Streaming Pipeline ---")
 
-# 1. Load Dimension Table (Standard JSON)
 my_profile_map = load_customer_map_json(customer_path)
 
-# 2. Stream JSONL Fact Table, Write Silver CSV, generate Gold math
-gold_metrics = process_streaming_pipeline(
+gold_metrics = run_streaming_pipeline(
     stream_input_path=order_stream_path, 
     profile_map=my_profile_map, 
     silver_csv_path=silver_output_path, 
     dlq_json_path=dlq_output_path
 )
 
-# 3. Save Gold aggregations
 save_gold_csv(gold_metrics, 'gold_restaurant_metrics.csv')
 
 print("--- Pipeline Complete ---")
